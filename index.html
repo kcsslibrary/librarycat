@@ -3198,8 +3198,8 @@ function doPost(e) {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 
-          'Content-Type': 'application/json'
-          x-goog-api-key': apiKey
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
         },
         body: JSON.stringify(body)
       });
