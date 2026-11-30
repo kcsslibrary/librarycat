@@ -1664,7 +1664,7 @@
 
     async function callGeminiWithFallback(payload, allowSearchGrounding = false) {
       const apiKey = (localStorage.getItem(GEMINI_KEY_STORAGE) || '').trim();
-      const modelsToTry = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+      const modelsToTry = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
       let lastError = null;
 
       for (const model of modelsToTry) {
@@ -1810,6 +1810,16 @@
       lookupISBN();
     }
 
+    function isbn13To10(isbn13) {
+      if (!/^978\d{10}$/.test(isbn13)) return '';
+      const core = isbn13.slice(3, 12);
+      let sum = 0;
+      for (let i = 0; i < 9; i++) sum += parseInt(core[i], 10) * (10 - i);
+      const rem = 11 - (sum % 11);
+      const check = rem === 10 ? 'X' : (rem === 11 ? '0' : String(rem));
+      return core + check;
+    }
+
     async function lookupISBN() {
       const isbn = cleanIsbn(document.getElementById('isbnInput').value);
       const statusBox = document.getElementById('isbnStatusText');
@@ -1823,20 +1833,64 @@
 
       fallbackCard.classList.add('hidden');
       statusBox.classList.remove('hidden');
-      statusBox.textContent = `🔍 第 1 層：正在嚴格查詢 Google Books API (ISBN: ${isbn})...`;
       btn.disabled = true;
 
-      let bookMeta = null;
-      let sourceLabel = '';
-
       try {
-        // Tier 1: Google Books API (Strict ISBN match)
+        // 優先模式：若已綁定 Google Apps Script 網址，直接走免 VPN 雲端查書＋自動編目
+        const gasUrl = (localStorage.getItem(GAS_URL_KEY) || '').trim();
+        if (gasUrl) {
+          statusBox.textContent = `☁️ 正在透過雲端代理免 VPN 聯網搜查 ISBN (${isbn}) 並自動編目...`;
+          try {
+            const sep = gasUrl.includes('?') ? '&' : '?';
+            const res = await fetch(`${gasUrl}${sep}action=autoCatalog&isbn=${encodeURIComponent(isbn)}`);
+            if (res.ok) {
+              const data = await res.json();
+              if (data.ok && data.found && data.book) {
+                document.getElementById('titleInput').value = data.book.title || '';
+                document.getElementById('authorInput').value = data.book.author || '';
+                if (data.book.pages) {
+                  document.getElementById('pagesInput').value = data.book.pages;
+                }
+                if (data.book.summary) {
+                  document.getElementById('aiPromptNotes').value = data.book.summary;
+                }
+
+                statusBox.textContent = `✅ 已於「${data.source}」找到《${data.book.title}》並完成自動四行編目！`;
+                autoGenerateAuthorCode(true);
+
+                if (data.cataloging) {
+                  applyAiCatalogingResult(data.cataloging);
+                  showToast(`✨ 雲端自動編目完成：《${data.book.title}》`, 'success');
+                } else {
+                  await runAiCataloging(true);
+                }
+                return;
+              } else if (data.ok && data.found === false) {
+                const localKey = (localStorage.getItem(GEMINI_KEY_STORAGE) || '').trim();
+                if (!localKey) {
+                  statusBox.classList.add('hidden');
+                  document.getElementById('linkGoogleSearchFallback').href = `https://www.google.com/search?q=ISBN+${encodeURIComponent(isbn)}`;
+                  fallbackCard.classList.remove('hidden');
+                  showToast(data.error || '雲端查無此 ISBN 的嚴格相符書目，可改用 Google 搜尋或拍封面辨識', 'warning');
+                  return;
+                }
+              }
+            }
+          } catch (gasErr) {
+            console.warn('GAS autoCatalog fallback to local:', gasErr);
+          }
+        }
+
+        // 備援模式：未綁定 GAS 時，走原本瀏覽器三層查詢
+        let bookMeta = null;
+        let sourceLabel = '';
+
+        statusBox.textContent = `🔍 第 1 層：正在嚴格查詢 Google Books API (ISBN: ${isbn})...`;
         bookMeta = await queryGoogleBooksStrict(isbn);
         if (bookMeta) {
           sourceLabel = 'Google Books 官方書目';
         }
 
-        // Tier 2: Open Library API (Strict ISBN match)
         if (!bookMeta) {
           statusBox.textContent = `🔍 第 2 層：Google Books 無完全相符紀錄，正在查詢 Open Library API...`;
           bookMeta = await queryOpenLibraryStrict(isbn);
@@ -1845,7 +1899,6 @@
           }
         }
 
-        // Tier 3: Gemini AI with Google Search Grounding (for newly published HK/Taiwan books)
         if (!bookMeta) {
           statusBox.textContent = `🌐 第 3 層：正在啟動 Google 聯網搜查（專查港台新書與繁體中文譯本）...`;
           bookMeta = await queryGeminiSearchIsbn(isbn);
@@ -1862,7 +1915,6 @@
           return;
         }
 
-        // Populate book fields
         document.getElementById('titleInput').value = bookMeta.title || '';
         document.getElementById('authorInput').value = bookMeta.author || '';
         if (bookMeta.pages) {
@@ -1882,6 +1934,7 @@
 
     async function queryGoogleBooksStrict(isbn) {
       try {
+        const isbn10 = isbn13To10(isbn);
         const res = await fetch(`https://www.googleapis.com/books/v1/volumes?q=isbn:${encodeURIComponent(isbn)}`);
         if (!res.ok) return null;
         const data = await res.json();
@@ -1890,7 +1943,10 @@
         for (const item of data.items) {
           const info = item.volumeInfo || {};
           const identifiers = info.industryIdentifiers || [];
-          const exactMatch = identifiers.some(idObj => cleanIsbn(idObj.identifier) === isbn);
+          const exactMatch = identifiers.some(idObj => {
+            const clean = cleanIsbn(idObj.identifier);
+            return clean === isbn || (isbn10 && clean === isbn10);
+          });
           if (exactMatch && info.title) {
             const title = info.subtitle ? `${info.title}：${info.subtitle}` : info.title;
             const author = Array.isArray(info.authors) ? info.authors.join(' / ') : '';
@@ -2919,52 +2975,190 @@
 
     function getGasScriptTemplate() {
       return [
-        'function doGet(e) {',
-        '  var sheet = getOrCreateSheet_();',
-        '  var rows = sheet.getDataRange().getValues();',
-        '  var records = [];',
-        '  for (var i = 1; i < rows.length; i++) {',
-        '    if (rows[i][0]) {',
-        '      try { records.push(JSON.parse(rows[i][1])); } catch (err) {}',
-        '    }',
-        '  }',
-        '  return ContentService.createTextOutput(JSON.stringify({ ok: true, records: records }))',
-        '    .setMimeType(ContentService.MimeType.JSON);',
-        '}',
-        '',
-        'function doPost(e) {',
-        '  var sheet = getOrCreateSheet_();',
-        '  var payload = JSON.parse(e.postData.contents || "{}");',
-        '  if (payload.action === "syncAll" && Array.isArray(payload.records)) {',
-        '    sheet.clearContents();',
-        '    sheet.appendRow(["ID", "JSON", "Title", "Status", "UpdatedAt"]);',
-        '    payload.records.forEach(function(r) {',
-        '      sheet.appendRow([r.id, JSON.stringify(r), r.title, r.status, r.updatedAt]);',
-        '    });',
-        '  } else if (payload.action === "upsert" && payload.record) {',
-        '    var r = payload.record;',
-        '    var rows = sheet.getDataRange().getValues();',
-        '    var foundRow = -1;',
-        '    for (var i = 1; i < rows.length; i++) {',
-        '      if (rows[i][0] === r.id) { foundRow = i + 1; break; }',
-        '    }',
-        '    var rowVals = [r.id, JSON.stringify(r), r.title, r.status, r.updatedAt];',
-        '    if (foundRow > 0) sheet.getRange(foundRow, 1, 1, 5).setValues([rowVals]);',
-        '    else sheet.appendRow(rowVals);',
-        '  }',
-        '  return ContentService.createTextOutput(JSON.stringify({ ok: true }))',
-        '    .setMimeType(ContentService.MimeType.JSON);',
-        '}',
-        '',
-        'function getOrCreateSheet_() {',
-        '  var ss = SpreadsheetApp.getActiveSpreadsheet();',
-        '  var sheet = ss.getSheetByName("CatalogRecords");',
-        '  if (!sheet) {',
-        '    sheet = ss.insertSheet("CatalogRecords");',
-        '    sheet.appendRow(["ID", "JSON", "Title", "Status", "UpdatedAt"]);',
-        '  }',
-        '  return sheet;',
-        '}'
+        "// 香港學校圖書館：Google Sheets 同步 ＋ 免 VPN 雲端查書與 AI 自動編目代理",
+        "// 請於 Apps Script「專案設定 -> 指令碼屬性」新增 GEMINI_API_KEY",
+        "function doGet(e) {",
+        "  var params = (e && e.parameter) ? e.parameter : {};",
+        "  if (params.action === 'autoCatalog' && params.isbn) {",
+        "    return jsonResponse_(handleAutoCatalog_(params.isbn));",
+        "  }",
+        "  var sheet = getOrCreateSheet_();",
+        "  var rows = sheet.getDataRange().getValues();",
+        "  var records = [];",
+        "  for (var i = 1; i < rows.length; i++) {",
+        "    if (rows[i][0]) {",
+        "      try { records.push(JSON.parse(rows[i][1])); } catch (err) {}",
+        "    }",
+        "  }",
+        "  return jsonResponse_({ ok: true, records: records });",
+        "}",
+        "",
+        "function doPost(e) {",
+        "  var sheet = getOrCreateSheet_();",
+        "  var payload = JSON.parse((e && e.postData && e.postData.contents) ? e.postData.contents : '{}');",
+        "  if (payload.action === 'syncAll' && Array.isArray(payload.records)) {",
+        "    sheet.clearContents();",
+        "    sheet.appendRow(['ID', 'JSON', 'Title', 'Status', 'UpdatedAt']);",
+        "    payload.records.forEach(function(r) {",
+        "      sheet.appendRow([r.id, JSON.stringify(r), r.title, r.status, r.updatedAt]);",
+        "    });",
+        "  } else if (payload.action === 'upsert' && payload.record) {",
+        "    var r = payload.record;",
+        "    var rows = sheet.getDataRange().getValues();",
+        "    var foundRow = -1;",
+        "    for (var i = 1; i < rows.length; i++) {",
+        "      if (rows[i][0] === r.id) { foundRow = i + 1; break; }",
+        "    }",
+        "    var rowVals = [r.id, JSON.stringify(r), r.title, r.status, r.updatedAt];",
+        "    if (foundRow > 0) sheet.getRange(foundRow, 1, 1, 5).setValues([rowVals]);",
+        "    else sheet.appendRow(rowVals);",
+        "  }",
+        "  return jsonResponse_({ ok: true });",
+        "}",
+        "",
+        "function handleAutoCatalog_(rawIsbn) {",
+        "  var isbn = String(rawIsbn || '').replace(/[^0-9Xx]/g, '').toUpperCase();",
+        "  if (isbn.length !== 10 && isbn.length !== 13) return { ok: false, error: '無效的 ISBN 格式' };",
+        "  var apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');",
+        "  var book = fetchGoogleBooks_(isbn);",
+        "  var source = book ? 'Google Books 官方書目' : '';",
+        "  if (!book) {",
+        "    book = fetchOpenLibrary_(isbn);",
+        "    if (book) source = 'Open Library 書目庫';",
+        "  }",
+        "  if (!book && apiKey) {",
+        "    var s = searchIsbnWithGemini_(isbn, apiKey);",
+        "    if (s && s.found && s.title) {",
+        "      book = { title: s.title, author: s.author || '', pages: String(s.pages || '').replace(/\\D/g, ''), summary: s.summary || '' };",
+        "      source = 'Google 聯網搜查 (' + (s.modelUsed || 'Gemini') + ')';",
+        "    }",
+        "  }",
+        "  if (!book) {",
+        "    return { ok: true, found: false, error: apiKey ? '三層資料庫與聯網搜尋皆查無完全相符的 ISBN' : '查無書目，且後端尚未設定 GEMINI_API_KEY' };",
+        "  }",
+        "  var cataloging = apiKey ? catalogBookWithGemini_(book, apiKey) : null;",
+        "  return { ok: true, found: true, source: source, book: book, cataloging: cataloging };",
+        "}",
+        "",
+        "function fetchGoogleBooks_(isbn) {",
+        "  try {",
+        "    var isbn10 = isbn13To10_(isbn);",
+        "    var res = UrlFetchApp.fetch('https://www.googleapis.com/books/v1/volumes?q=isbn:' + encodeURIComponent(isbn), { muteHttpExceptions: true });",
+        "    if (res.getResponseCode() !== 200) return null;",
+        "    var data = JSON.parse(res.getContentText());",
+        "    if (!data.items || !data.items.length) return null;",
+        "    for (var i = 0; i < data.items.length; i++) {",
+        "      var info = data.items[i].volumeInfo || {};",
+        "      var ids = info.industryIdentifiers || [];",
+        "      var matched = ids.some(function(idObj) {",
+        "        var c = String(idObj.identifier || '').replace(/[^0-9Xx]/g, '').toUpperCase();",
+        "        return c === isbn || (isbn10 && c === isbn10);",
+        "      });",
+        "      if (matched && info.title) {",
+        "        return {",
+        "          title: info.subtitle ? (info.title + '：' + info.subtitle) : info.title,",
+        "          author: Array.isArray(info.authors) ? info.authors.join(' / ') : '',",
+        "          pages: info.pageCount ? String(info.pageCount) : '',",
+        "          summary: info.description ? String(info.description).slice(0, 200) : ''",
+        "        };",
+        "      }",
+        "    }",
+        "  } catch (e) {}",
+        "  return null;",
+        "}",
+        "",
+        "function fetchOpenLibrary_(isbn) {",
+        "  try {",
+        "    var key = 'ISBN:' + isbn;",
+        "    var res = UrlFetchApp.fetch('https://openlibrary.org/api/books?bibkeys=' + encodeURIComponent(key) + '&format=json&jscmd=data', { muteHttpExceptions: true });",
+        "    if (res.getResponseCode() !== 200) return null;",
+        "    var entry = JSON.parse(res.getContentText())[key];",
+        "    if (!entry || !entry.title) return null;",
+        "    return {",
+        "      title: entry.title,",
+        "      author: Array.isArray(entry.authors) ? entry.authors.map(function(a) { return a.name; }).join(' / ') : '',",
+        "      pages: entry.number_of_pages ? String(entry.number_of_pages) : '',",
+        "      summary: ''",
+        "    };",
+        "  } catch (e) {}",
+        "  return null;",
+        "}",
+        "",
+        "function searchIsbnWithGemini_(isbn, apiKey) {",
+        "  var prompt = '請使用 Google 搜尋查詢 ISBN「' + isbn + '」的完整書目資料（特別是香港、台灣繁體中文或英文圖書）。\\n' +",
+        "    '嚴格規定：若找不到與 ISBN ' + isbn + ' 完全相符的書籍，請只回傳 {\"found\": false}，絕不可猜測或張冠李戴。\\n' +",
+        "    '若找到完全相符的書籍，請只輸出純 JSON（不要 markdown 標記）：\\n' +",
+        "    '{\"found\": true, \"title\": \"完整書名\", \"author\": \"中文譯名與外國原作者英文名（例：蘇珊．柯林斯 Suzanne Collins）\", \"pages\": \"頁數純數字或空字串\", \"summary\": \"50字內內容簡介\"}';",
+        "  var res = callGeminiBackend_(apiKey, { contents: [{ role: 'user', parts: [{ text: prompt }] }], tools: [{ google_search: {} }] });",
+        "  if (!res.ok) return null;",
+        "  var parsed = extractJson_(res.text);",
+        "  if (parsed) parsed.modelUsed = res.model;",
+        "  return parsed;",
+        "}",
+        "",
+        "function catalogBookWithGemini_(book, apiKey) {",
+        "  var sys = '你是香港中學圖書館資深館長，正指導助理編目。請嚴格遵守以下校內規則並只輸出純 JSON（不加 markdown）：\\n' +",
+        "    '1. 語言：中文書或中英對照書 language=\"Chi\"（賴永祥中國圖書分類法）；純英文書 language=\"Eng\"（杜威 DDC，英文小說 classification=\"F\" 且 isEngFiction=true）。\\n' +",
+        "    '2. 小說細分類號：中國／港台小說=857；日本翻譯小說=861.57；韓國翻譯小說=862.57；歐美及其他翻譯小說=889；非小說中文散文詩詞寫作=811.9 或 855；心理學=176.5；漫畫=947.41。\\n' +",
+        "    '3. 第 1 行 curriculumArea 只能選自：[Chi, Eng, Maths, Csd, C.hist, Hist, Geog, Econ, Bafs, Bio, Chem, Phy, Sci, Ict, Tl, Va, Pe, Others]。凡中文 800 語文／文學／小說必為 \"Chi\"；心理學、漫畫、哲學、宗教等非 17 科一律填 \"Others\"。\\n' +",
+        "    '4. 第 2 行 bookSubject 只能選自：[Acc, A. Maths, App. Maths, Art, Bio, Career, Car, Chem, 中史, 中文, 中文及文化, 文學, CM, CE, CP, Coun, D&T, Dict, Dis, EPA, Eco, Ed, Ency, Eng, Eng Lit, ES, F, Geog, Hist, HE, IS, Life, LS, Maths, Mu, NHM, O, P, PE, Phy, PL, Psy, P. Maths, 普, R, Ref, Rel, SE, Sci, SS, TR, Tour]（小說填 F、非小說中文文學填 文學、心理學填 Psy、漫畫填 Car、公開試參考書填 Ref）。\\n' +",
+        "    '5. 若為歐美翻譯書，author 請同時保留中文譯名與英文原名。\\n' +",
+        "    '輸出 JSON：{\"title\":\"書名\",\"author\":\"作者\",\"pages\":\"頁數數字或空字串\",\"language\":\"Chi或Eng\",\"categoryName\":\"所屬類別名稱\",\"curriculumArea\":\"第1行學科\",\"bookSubject\":\"第2行短碼\",\"classification\":\"第3行分類號\",\"isEngFiction\":false,\"isPublicExamRef\":false,\"explainCategory\":\"類別判斷原因\",\"explainLine1\":\"第1行學科解說\",\"explainLine2\":\"第2行代碼解說\",\"explainLine3\":\"第3行分類號解說\"}';",
+        "  var userPrompt = '請分析這本書的 4 行編目資料：\\n書名：' + book.title + '\\n作者：' + (book.author || '未知') + '\\n頁數：' + (book.pages || '未知') + '\\n簡介：' + (book.summary || '無');",
+        "  var res = callGeminiBackend_(apiKey, { systemInstruction: { parts: [{ text: sys }] }, contents: [{ role: 'user', parts: [{ text: userPrompt }] }] });",
+        "  return res.ok ? extractJson_(res.text) : null;",
+        "}",
+        "",
+        "function callGeminiBackend_(apiKey, payload) {",
+        "  var models = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];",
+        "  for (var i = 0; i < models.length; i++) {",
+        "    var model = models[i];",
+        "    var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent';",
+        "    try {",
+        "      var res = UrlFetchApp.fetch(url, { method: 'post', contentType: 'application/json', headers: { 'x-goog-api-key': apiKey }, payload: JSON.stringify(payload), muteHttpExceptions: true });",
+        "      if (res.getResponseCode() === 200) {",
+        "        var data = JSON.parse(res.getContentText());",
+        "        var parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];",
+        "        var text = parts.map(function(p) { return p.text || ''; }).join('\\n').trim();",
+        "        if (text) return { ok: true, text: text, model: model };",
+        "      }",
+        "    } catch (e) {}",
+        "  }",
+        "  return { ok: false };",
+        "}",
+        "",
+        "function isbn13To10_(isbn13) {",
+        "  if (!/^978\\d{10}$/.test(isbn13)) return '';",
+        "  var core = isbn13.slice(3, 12);",
+        "  var sum = 0;",
+        "  for (var i = 0; i < 9; i++) sum += parseInt(core[i], 10) * (10 - i);",
+        "  var rem = 11 - (sum % 11);",
+        "  return core + (rem === 10 ? 'X' : (rem === 11 ? '0' : String(rem)));",
+        "}",
+        "",
+        "function extractJson_(rawText) {",
+        "  try {",
+        "    var cleaned = String(rawText || '').replace(/```json/gi, '').replace(/```/g, '').trim();",
+        "    var first = cleaned.indexOf('{');",
+        "    var last = cleaned.lastIndexOf('}');",
+        "    if (first === -1 || last === -1) return null;",
+        "    return JSON.parse(cleaned.slice(first, last + 1));",
+        "  } catch (e) { return null; }",
+        "}",
+        "",
+        "function getOrCreateSheet_() {",
+        "  var ss = SpreadsheetApp.getActiveSpreadsheet();",
+        "  var sheet = ss.getSheetByName('CatalogRecords');",
+        "  if (!sheet) {",
+        "    sheet = ss.insertSheet('CatalogRecords');",
+        "    sheet.appendRow(['ID', 'JSON', 'Title', 'Status', 'UpdatedAt']);",
+        "  }",
+        "  return sheet;",
+        "}",
+        "",
+        "function jsonResponse_(obj) {",
+        "  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);",
+        "}"
       ].join('\n');
     }
 
